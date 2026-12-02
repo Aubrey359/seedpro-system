@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { serve } from 'bun';
 import { db } from './db';
-import { verifyToken } from './auth';
+import { verifyToken, isCeo } from './auth';
 import authRoutes from './routes/auth';
 import branchRoutes from './routes/branches';
 import userRoutes from './routes/users';
@@ -15,6 +15,7 @@ import hrRoutes from './routes/hr';
 import fleetRoutes from './routes/fleet';
 import marketingRoutes from './routes/marketing';
 import accountingRoutes from './routes/accounting';
+import publicRoutes from './routes/public';
 
 const app = new Hono();
 
@@ -23,12 +24,20 @@ app.use('*', cors({ origin: '*', credentials: true }));
 // Auth middleware
 app.use('/api/*', async (c, next) => {
   const path = c.req.path;
-  if (path === '/api/auth/login' || path === '/api/auth/register') return next();
+  // The storefront posts orders here without logging in; CORS preflights carry no token either.
+  if (path === '/api/public' || path.startsWith('/api/public/')) return next();
+  if (c.req.method === 'OPTIONS') return next();
+  if (path === '/api/auth/login') return next();
   const header = c.req.header('Authorization') || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : (c.req.query('token') || '');
   if (!token) return c.json({ error: 'Unauthorized' }, 401);
   try {
-    const payload = await verifyToken(token);
+    const payload = (await verifyToken(token)) as any;
+    // Every account except the CEO works inside exactly one branch. Refusing a
+    // branch-less token keeps no query from falling back to "all branches".
+    if (!isCeo(payload) && !payload.branch_id) {
+      return c.json({ error: 'This account is not assigned to a branch' }, 403);
+    }
     (c as any).set('user', payload);
     return next();
   } catch {
@@ -48,6 +57,7 @@ app.route('/api/hr', hrRoutes);
 app.route('/api/fleet', fleetRoutes);
 app.route('/api/marketing', marketingRoutes);
 app.route('/api/accounting', accountingRoutes);
+app.route('/api/public', publicRoutes);
 
 // Health
 app.get('/api/health', (c) => c.json({ ok: true }));

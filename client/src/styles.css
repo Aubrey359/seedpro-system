@@ -1,0 +1,23 @@
+/* Base layout rules for the ERP client. Tailwind comes from the CDN, so this
+   file holds only what utilities cannot express. */
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+/* Phones: 16px form text stops iOS zooming into every field, and 40px
+   controls give a finger something to hit. */
+@media (max-width: 640px) {
+  input,
+  select,
+  textarea {
+    font-size: 16px;
+    min-height: 40px;
+  }
+}
+
+/* Long tables keep their own scroll area instead of stretching the page. */
+@media (max-width: 1024px) {
+  table {
+    min-width: 36rem;
+  }
+}

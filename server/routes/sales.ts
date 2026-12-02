@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db';
-import { hasRole } from '../auth';
+import { hasRole, scopeBranch, enforceBranch, ownRow, branchScope } from '../auth';
 import { nextCounter } from '../db';
 
 const app = new Hono();
@@ -20,7 +20,7 @@ function genCreditNoteNumber(): string {
 app.get('/tax-rates', (c) => c.json(db.prepare('SELECT * FROM tax_rates').all()));
 
 app.get('/', (c) => {
-  const branchId = c.req.query('branch_id');
+  const branchId = scopeBranch(c);
   const from = c.req.query('from');
   const to = c.req.query('to');
   let sql = `SELECT s.*, b.name AS branch_name, c.name AS customer_name2, u.name AS user_name
@@ -39,7 +39,7 @@ app.get('/', (c) => {
 
 app.get('/:id', (c) => {
   const id = c.req.param('id');
-  const sale = db.prepare('SELECT * FROM sales WHERE id = ?').get(id) as any;
+  const sale = ownRow(c, 'SELECT * FROM sales WHERE id = ?', id);
   if (!sale) return c.json({ error: 'Not found' }, 404);
   sale.items = db.prepare('SELECT si.*, p.name AS product_name FROM sale_items si JOIN products p ON p.id=si.product_id WHERE si.sale_id = ?').all(id);
   return c.json(sale);
@@ -57,6 +57,8 @@ app.post('/', async (c) => {
   const parsed = schema.safeParse(body);
   if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
   const d = parsed.data;
+  // A branch account can only sell from its own branch.
+  d.branch_id = enforceBranch(c, d.branch_id) ?? d.branch_id;
 
   let subtotal = 0;
   let taxVatable = 0, taxExempt = 0, taxZero = 0;
@@ -127,11 +129,21 @@ app.post('/credit-note', async (c) => {
   const parsed = schema.safeParse(body);
   if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
   const d = parsed.data;
+  // A branch account can only credit a sale of its own branch.
+  const pinned = branchScope(user);
+  if (pinned !== null) {
+    const sale = d.sale_id ? (db.prepare('SELECT branch_id FROM sales WHERE id = ?').get(d.sale_id) as any) : null;
+    if (!sale || Number(sale.branch_id) !== pinned) return c.json({ error: 'Choose a sale from your branch' }, 403);
+  }
   const cn = genCreditNoteNumber();
   db.prepare('INSERT INTO credit_notes (credit_note_number, sale_id, customer_id, amount, reason) VALUES (?, ?, ?, ?, ?)').run(cn, d.sale_id ?? null, d.customer_id ?? null, d.amount, d.reason ?? null);
   return c.json({ credit_note_number: cn });
 });
 
-app.get('/credit-notes', (c) => c.json(db.prepare('SELECT * FROM credit_notes ORDER BY created_at DESC').all()));
+app.get('/credit-notes', (c) => {
+  const branchId = scopeBranch(c);
+  const sql = 'SELECT cn.* FROM credit_notes cn LEFT JOIN sales s ON s.id=cn.sale_id' + (branchId ? ' WHERE s.branch_id = ?' : '') + ' ORDER BY cn.created_at DESC';
+  return c.json(db.prepare(sql).all(...(branchId ? [branchId] : [])));
+});
 
 export default app;

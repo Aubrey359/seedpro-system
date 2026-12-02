@@ -1,14 +1,14 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db';
-import { hasRole } from '../auth';
+import { hasRole, scopeBranch, enforceBranch } from '../auth';
 import { nextCounter } from '../db';
 
 const app = new Hono();
 
 // Stock levels (optionally by branch)
 app.get('/levels', (c) => {
-  const branchId = c.req.query('branch_id');
+  const branchId = scopeBranch(c);
   let sql = `SELECT sl.*, p.name AS product_name, p.sku, p.reorder_level, p.unit, b.name AS branch_name
              FROM stock_levels sl JOIN products p ON p.id=sl.product_id JOIN branches b ON b.id=sl.branch_id`;
   const params: any[] = [];
@@ -19,7 +19,7 @@ app.get('/levels', (c) => {
 
 // Low stock
 app.get('/low-stock', (c) => {
-  const branchId = c.req.query('branch_id');
+  const branchId = scopeBranch(c);
   let sql = `SELECT sl.*, p.name AS product_name, p.sku, p.reorder_level, p.unit, b.name AS branch_name
              FROM stock_levels sl JOIN products p ON p.id=sl.product_id JOIN branches b ON b.id=sl.branch_id
              WHERE sl.quantity <= p.reorder_level`;
@@ -30,7 +30,7 @@ app.get('/low-stock', (c) => {
 
 // Movements list
 app.get('/movements', (c) => {
-  const branchId = c.req.query('branch_id');
+  const branchId = scopeBranch(c);
   const productId = c.req.query('product_id');
   const type = c.req.query('type');
   let sql = `SELECT sm.*, p.name AS product_name, p.sku, b.name AS branch_name, u.name AS user_name
@@ -65,6 +65,7 @@ app.post('/movement', async (c) => {
   const parsed = schema.safeParse(body);
   if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
   const d = parsed.data;
+  d.branch_id = enforceBranch(c, d.branch_id) ?? d.branch_id;
   const total = (d.unit_cost ?? 0) * d.quantity;
   const delta = ['purchase', 'transfer_in', 'return', 'production_in', 'adjustment'].includes(d.type) ? d.quantity : -d.quantity;
   // damage and stock_return to main: handled by type semantics; damage reduces stock
@@ -84,6 +85,8 @@ app.post('/transfer', async (c) => {
   const parsed = schema.safeParse(body);
   if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
   const d = parsed.data;
+  // a branch account can only move stock out of its own branch
+  d.from_branch_id = enforceBranch(c, d.from_branch_id) ?? d.from_branch_id;
   // out
   db.prepare(`INSERT INTO stock_movements (branch_id, product_id, type, quantity, reference, notes, user_id) VALUES (?, ?, 'transfer_out', ?, ?, ?, ?)`)
     .run(d.from_branch_id, d.product_id, d.quantity, 'TRF', d.notes ?? null, Number(user.sub));
@@ -97,7 +100,7 @@ app.post('/transfer', async (c) => {
 
 // Stock expenses
 app.get('/expenses', (c) => {
-  const branchId = c.req.query('branch_id');
+  const branchId = scopeBranch(c);
   let sql = 'SELECT se.*, b.name AS branch_name, u.name AS user_name FROM stock_expenses se JOIN branches b ON b.id=se.branch_id LEFT JOIN users u ON u.id=se.user_id WHERE 1=1';
   const params: any[] = [];
   if (branchId) { sql += ' AND se.branch_id = ?'; params.push(branchId); }
@@ -112,6 +115,7 @@ app.post('/expenses', async (c) => {
   const parsed = schema.safeParse(body);
   if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
   const d = parsed.data;
+  d.branch_id = enforceBranch(c, d.branch_id) ?? d.branch_id;
   db.prepare('INSERT INTO stock_expenses (branch_id, expense_type, amount, description, user_id) VALUES (?, ?, ?, ?, ?)')
     .run(d.branch_id, d.expense_type, d.amount, d.description ?? null, Number(user.sub));
   return c.json({ ok: true });

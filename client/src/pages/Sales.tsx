@@ -68,8 +68,8 @@ export default function Sales() {
         </div>
         <div className="space-y-2">
           {form.items.map((it, i) => (
-            <div key={i} className="flex gap-2">
-              <select className="border p-2 rounded flex-1" value={it.product_id} onChange={(e) => updItem(i, 'product_id', e.target.value)}>
+            <div key={i} className="flex flex-wrap items-center gap-2">
+              <select className="border p-2 rounded w-full min-w-0 sm:w-auto sm:flex-1" value={it.product_id} onChange={(e) => updItem(i, 'product_id', e.target.value)}>
                 <option value="">Product</option>
                 {products.map((p: any) => <option key={p.id} value={p.id}>{p.name}</option>)}
               </select>

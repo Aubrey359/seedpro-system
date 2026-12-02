@@ -68,12 +68,12 @@ if (coaCount.c === 0) {
   for (const a of accounts) stmt.run(...a);
 }
 
-// Seed default branch
-const branchCount = db.prepare('SELECT COUNT(*) as c FROM branches').get() as { c: number };
-if (branchCount.c === 0) {
-  db.prepare('INSERT INTO branches (code, name, is_main) VALUES (?, ?, 1)').run('HQ', 'Main Branch (HQ)');
-  db.prepare('INSERT INTO branches (code, name) VALUES (?, ?)').run('BR1', 'Branch 1');
-}
+// The four trading branches. Kenol is the head office the website sells from.
+db.exec(`
+  UPDATE OR IGNORE branches SET code='KEN', name='Kenol', is_main=1 WHERE id=1;
+  UPDATE OR IGNORE branches SET code='ELD', name='Eldoret', is_main=0 WHERE id=2;
+  INSERT OR IGNORE INTO branches (id, code, name, is_main) VALUES (3, 'NAR', 'Narok', 0), (4, 'NAK', 'Nakuru', 0);
+`);
 
 export function nextCounter(name: string): number {
   db.prepare('UPDATE counters SET value = value + 1 WHERE name = ?').run(name);

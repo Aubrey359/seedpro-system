@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db';
-import { hasRole } from '../auth';
+import { hasRole, scopeBranch, enforceBranch, ownRow } from '../auth';
 import { nextCounter } from '../db';
 
 const app = new Hono();
@@ -121,9 +121,19 @@ app.get('/reports/balance-sheet', (c) => {
 app.get('/reports/cash-flow', (c) => {
   const from = c.req.query('from') || '2000-01-01';
   const to = c.req.query('to') || '2100-12-31';
-  const deposits = db.prepare(`SELECT COALESCE(SUM(amount),0) AS v FROM bank_transactions WHERE type='deposit' AND date >= ? AND date <= ?`).get(from, to) as any;
-  const withdrawals = db.prepare(`SELECT COALESCE(SUM(amount),0) AS v FROM bank_transactions WHERE type='withdrawal' AND date >= ? AND date <= ?`).get(from, to) as any;
-  return c.json({ from, to, deposits: deposits?.v ?? 0, withdrawals: withdrawals?.v ?? 0, net: (deposits?.v ?? 0) - (withdrawals?.v ?? 0) });
+  const branchId = scopeBranch(c);
+  // Transactions belong to a bank account, and a bank account belongs to a branch.
+  const sum = (type: string) =>
+    (db
+      .prepare(
+        `SELECT COALESCE(SUM(bt.amount),0) AS v FROM bank_transactions bt
+         JOIN bank_accounts ba ON ba.id = bt.bank_account_id
+         WHERE bt.type = ? AND bt.date >= ? AND bt.date <= ?` + (branchId ? ' AND ba.branch_id = ?' : ''),
+      )
+      .get(...(branchId ? [type, from, to, branchId] : [type, from, to])) as any)?.v ?? 0;
+  const deposits = sum('deposit');
+  const withdrawals = sum('withdrawal');
+  return c.json({ from, to, deposits, withdrawals, net: deposits - withdrawals });
 });
 
 // Statement of changes in equity
@@ -139,10 +149,13 @@ app.get('/reports/equity-changes', (c) => {
 app.get('/reports/tax', (c) => {
   const from = c.req.query('from') || '2000-01-01';
   const to = c.req.query('to') || '2100-12-31';
-  const vatable = db.prepare(`SELECT COALESCE(SUM(tax_vatable),0) AS v, COALESCE(SUM(tax_total),0) AS t FROM sales WHERE date(created_at) >= ? AND date(created_at) <= ?`).get(from, to) as any;
-  const exempt = db.prepare(`SELECT COALESCE(SUM(tax_exempt),0) AS v FROM sales WHERE date(created_at) >= ? AND date(created_at) <= ?`).get(from, to) as any;
-  const zero = db.prepare(`SELECT COALESCE(SUM(tax_zero_rated),0) AS v FROM sales WHERE date(created_at) >= ? AND date(created_at) <= ?`).get(from, to) as any;
-  const totalSales = db.prepare(`SELECT COALESCE(SUM(total),0) AS v FROM sales WHERE date(created_at) >= ? AND date(created_at) <= ?`).get(from, to) as any;
+  const branchId = scopeBranch(c);
+  const where = `WHERE date(created_at) >= ? AND date(created_at) <= ?` + (branchId ? ' AND branch_id = ?' : '');
+  const args = (extra: any[] = []) => (branchId ? [from, to, branchId, ...extra] : [from, to]) as any[];
+  const vatable = db.prepare(`SELECT COALESCE(SUM(tax_vatable),0) AS v, COALESCE(SUM(tax_total),0) AS t FROM sales ${where}`).get(...args()) as any;
+  const exempt = db.prepare(`SELECT COALESCE(SUM(tax_exempt),0) AS v FROM sales ${where}`).get(...args()) as any;
+  const zero = db.prepare(`SELECT COALESCE(SUM(tax_zero_rated),0) AS v FROM sales ${where}`).get(...args()) as any;
+  const totalSales = db.prepare(`SELECT COALESCE(SUM(total),0) AS v FROM sales ${where}`).get(...args()) as any;
   return c.json({
     from, to,
     vatable_base: vatable?.v ?? 0,
@@ -155,7 +168,7 @@ app.get('/reports/tax', (c) => {
 
 // Sales per product / customer / individual / branch
 app.get('/reports/sales-by-product', (c) => {
-  const from = c.req.query('from'); const to = c.req.query('to'); const branchId = c.req.query('branch_id');
+  const from = c.req.query('from'); const to = c.req.query('to'); const branchId = scopeBranch(c);
   let sql = `SELECT p.id, p.name, p.sku, SUM(si.quantity) AS qty, SUM(si.total) AS total
              FROM sale_items si JOIN products p ON p.id=si.product_id JOIN sales s ON s.id=si.sale_id WHERE 1=1`;
   const params: any[] = [];
@@ -167,18 +180,19 @@ app.get('/reports/sales-by-product', (c) => {
 });
 
 app.get('/reports/sales-by-customer', (c) => {
-  const from = c.req.query('from'); const to = c.req.query('to');
+  const from = c.req.query('from'); const to = c.req.query('to'); const branchId = scopeBranch(c);
   let sql = `SELECT c.id, c.name, COUNT(s.id) AS sales_count, COALESCE(SUM(s.total),0) AS total
              FROM customers c LEFT JOIN sales s ON s.customer_id=c.id WHERE 1=1`;
   const params: any[] = [];
   if (from) { sql += ' AND date(s.created_at) >= ?'; params.push(from); }
   if (to) { sql += ' AND date(s.created_at) <= ?'; params.push(to); }
+  if (branchId) { sql += ' AND s.branch_id = ?'; params.push(branchId); }
   sql += ' GROUP BY c.id ORDER BY total DESC';
   return c.json(db.prepare(sql).all(...params));
 });
 
 app.get('/reports/sales-by-individual', (c) => {
-  const from = c.req.query('from'); const to = c.req.query('to'); const branchId = c.req.query('branch_id');
+  const from = c.req.query('from'); const to = c.req.query('to'); const branchId = scopeBranch(c);
   let sql = `SELECT u.id, u.name, COUNT(s.id) AS sales_count, COALESCE(SUM(s.total),0) AS total
              FROM users u LEFT JOIN sales s ON s.user_id=u.id WHERE 1=1`;
   const params: any[] = [];
@@ -190,34 +204,43 @@ app.get('/reports/sales-by-individual', (c) => {
 });
 
 app.get('/reports/sales-by-branch', (c) => {
-  const from = c.req.query('from'); const to = c.req.query('to');
+  const from = c.req.query('from'); const to = c.req.query('to'); const branchId = scopeBranch(c);
   let sql = `SELECT b.id, b.name, COUNT(s.id) AS sales_count, COALESCE(SUM(s.total),0) AS total
              FROM branches b LEFT JOIN sales s ON s.branch_id=b.id WHERE 1=1`;
   const params: any[] = [];
   if (from) { sql += ' AND date(s.created_at) >= ?'; params.push(from); }
   if (to) { sql += ' AND date(s.created_at) <= ?'; params.push(to); }
+  // A branch account only ever sees its own row.
+  if (branchId) { sql += ' AND b.id = ?'; params.push(branchId); }
   sql += ' GROUP BY b.id ORDER BY total DESC';
   return c.json(db.prepare(sql).all(...params));
 });
 
 // Bank accounts & transactions
-app.get('/bank-accounts', (c) => c.json(db.prepare('SELECT ba.*, b.name AS branch_name FROM bank_accounts ba LEFT JOIN branches b ON b.id=ba.branch_id').all()));
+app.get('/bank-accounts', (c) => {
+  const branchId = scopeBranch(c);
+  const sql = 'SELECT ba.*, b.name AS branch_name FROM bank_accounts ba LEFT JOIN branches b ON b.id=ba.branch_id' +
+    (branchId ? ' WHERE ba.branch_id = ?' : '');
+  return c.json(db.prepare(sql).all(...(branchId ? [branchId] : [])));
+});
 app.post('/bank-accounts', async (c) => {
   const body = await c.req.json();
   const schema = z.object({ branch_id: z.number().optional(), bank_name: z.string(), account_number: z.string(), balance: z.number().optional() });
   const parsed = schema.safeParse(body);
   if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
   const d = parsed.data;
-  db.prepare('INSERT INTO bank_accounts (branch_id, bank_name, account_number, balance) VALUES (?, ?, ?, ?)').run(d.branch_id ?? null, d.bank_name, d.account_number, d.balance ?? 0);
+  db.prepare('INSERT INTO bank_accounts (branch_id, bank_name, account_number, balance) VALUES (?, ?, ?, ?)').run(enforceBranch(c, d.branch_id), d.bank_name, d.account_number, d.balance ?? 0);
   return c.json({ ok: true });
 });
 
 app.get('/bank-transactions', (c) => {
   const accountId = c.req.query('account_id');
-  let sql = 'SELECT * FROM bank_transactions WHERE 1=1';
+  const branchId = scopeBranch(c);
+  let sql = 'SELECT bt.* FROM bank_transactions bt JOIN bank_accounts ba ON ba.id = bt.bank_account_id WHERE 1=1';
   const params: any[] = [];
-  if (accountId) { sql += ' AND bank_account_id = ?'; params.push(accountId); }
-  sql += ' ORDER BY date DESC';
+  if (accountId) { sql += ' AND bt.bank_account_id = ?'; params.push(accountId); }
+  if (branchId) { sql += ' AND ba.branch_id = ?'; params.push(branchId); }
+  sql += ' ORDER BY bt.date DESC';
   return c.json(db.prepare(sql).all(...params));
 });
 
@@ -227,6 +250,10 @@ app.post('/bank-transactions', async (c) => {
   const parsed = schema.safeParse(body);
   if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
   const d = parsed.data;
+  // The money must move in an account of this user's branch.
+  if (!ownRow(c, 'SELECT * FROM bank_accounts WHERE id = ?', d.bank_account_id)) {
+    return c.json({ error: 'Bank account not in your branch' }, 404);
+  }
   db.prepare('INSERT INTO bank_transactions (bank_account_id, date, description, amount, type) VALUES (?, ?, ?, ?, ?)').run(d.bank_account_id, d.date, d.description ?? null, d.amount, d.type);
   // update balance
   const delta = d.type === 'deposit' ? d.amount : -d.amount;
@@ -235,20 +262,38 @@ app.post('/bank-transactions', async (c) => {
 });
 
 app.put('/bank-transactions/:id/reconcile', async (c) => {
-  db.prepare('UPDATE bank_transactions SET reconciled = 1 WHERE id = ?').run(c.req.param('id'));
+  const id = c.req.param('id');
+  const row = ownRow(
+    c,
+    'SELECT bt.id, ba.branch_id FROM bank_transactions bt JOIN bank_accounts ba ON ba.id = bt.bank_account_id WHERE bt.id = ?',
+    id,
+  );
+  if (!row) return c.json({ error: 'Not found' }, 404);
+  db.prepare('UPDATE bank_transactions SET reconciled = 1 WHERE id = ?').run(id);
   return c.json({ ok: true });
 });
 
 // Bank reconciliation summary
 app.get('/reports/bank-recon', (c) => {
   const accountId = c.req.query('account_id');
-  const unreconciled = db.prepare('SELECT * FROM bank_transactions WHERE reconciled = 0' + (accountId ? ' AND bank_account_id = ?' : '')).all(...(accountId ? [accountId] : []));
-  const account = accountId ? db.prepare('SELECT * FROM bank_accounts WHERE id = ?').get(accountId) : null;
+  const branchId = scopeBranch(c);
+  const unreconciled = db
+    .prepare(
+      `SELECT bt.* FROM bank_transactions bt JOIN bank_accounts ba ON ba.id = bt.bank_account_id
+       WHERE bt.reconciled = 0` + (accountId ? ' AND bt.bank_account_id = ?' : '') + (branchId ? ' AND ba.branch_id = ?' : ''),
+    )
+    .all(...[...(accountId ? [accountId] : []), ...(branchId ? [branchId] : [])]);
+  const account = accountId ? ownRow(c, 'SELECT * FROM bank_accounts WHERE id = ?', accountId) : null;
   return c.json({ account, unreconciled });
 });
 
 // Fixed assets
-app.get('/fixed-assets', (c) => c.json(db.prepare('SELECT fa.*, b.name AS branch_name FROM fixed_assets fa LEFT JOIN branches b ON b.id=fa.branch_id ORDER BY fa.id').all()));
+app.get('/fixed-assets', (c) => {
+  const branchId = scopeBranch(c);
+  const sql = 'SELECT fa.*, b.name AS branch_name FROM fixed_assets fa LEFT JOIN branches b ON b.id=fa.branch_id' +
+    (branchId ? ' WHERE fa.branch_id = ?' : '') + ' ORDER BY fa.id';
+  return c.json(db.prepare(sql).all(...(branchId ? [branchId] : [])));
+});
 app.post('/fixed-assets', async (c) => {
   const user = (c as any).get('user') as any;
   if (!hasRole(user, 'admin', 'accountant')) return c.json({ error: 'Forbidden' }, 403);
@@ -257,7 +302,7 @@ app.post('/fixed-assets', async (c) => {
   const parsed = schema.safeParse(body);
   if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
   const d = parsed.data;
-  db.prepare('INSERT INTO fixed_assets (name, category, branch_id, purchase_date, purchase_cost, salvage_value, useful_life_years, depreciation_method) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(d.name, d.category ?? null, d.branch_id ?? null, d.purchase_date, d.purchase_cost, d.salvage_value ?? 0, d.useful_life_years, d.depreciation_method ?? 'straight_line');
+  db.prepare('INSERT INTO fixed_assets (name, category, branch_id, purchase_date, purchase_cost, salvage_value, useful_life_years, depreciation_method) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(d.name, d.category ?? null, enforceBranch(c, d.branch_id), d.purchase_date, d.purchase_cost, d.salvage_value ?? 0, d.useful_life_years, d.depreciation_method ?? 'straight_line');
   return c.json({ ok: true });
 });
 
@@ -266,7 +311,7 @@ app.post('/fixed-assets/:id/depreciate', async (c) => {
   const user = (c as any).get('user') as any;
   if (!hasRole(user, 'admin', 'accountant')) return c.json({ error: 'Forbidden' }, 403);
   const id = c.req.param('id');
-  const asset = db.prepare('SELECT * FROM fixed_assets WHERE id = ?').get(id) as any;
+  const asset = ownRow(c, 'SELECT * FROM fixed_assets WHERE id = ?', id);
   if (!asset) return c.json({ error: 'Not found' }, 404);
   const annualDep = (asset.purchase_cost - asset.salvage_value) / asset.useful_life_years;
   const monthlyDep = annualDep / 12;
@@ -287,7 +332,9 @@ app.post('/fixed-assets/:id/depreciate', async (c) => {
 });
 
 app.get('/fixed-assets/:id/schedule', (c) => {
-  return c.json(db.prepare('SELECT * FROM depreciation_schedule WHERE fixed_asset_id = ? ORDER BY period').all(c.req.param('id')));
+  const id = c.req.param('id');
+  if (!ownRow(c, 'SELECT * FROM fixed_assets WHERE id = ?', id)) return c.json({ error: 'Not found' }, 404);
+  return c.json(db.prepare('SELECT * FROM depreciation_schedule WHERE fixed_asset_id = ? ORDER BY period').all(id));
 });
 
 // Disposal of asset
@@ -300,7 +347,7 @@ app.post('/fixed-assets/:id/dispose', async (c) => {
   const parsed = schema.safeParse(body);
   if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
   const d = parsed.data;
-  const asset = db.prepare('SELECT * FROM fixed_assets WHERE id = ?').get(id) as any;
+  const asset = ownRow(c, 'SELECT * FROM fixed_assets WHERE id = ?', id);
   if (!asset) return c.json({ error: 'Not found' }, 404);
   db.prepare('UPDATE fixed_assets SET status = "disposed", disposed_at = ?, disposal_amount = ?, accumulated_depreciation = accumulated_depreciation WHERE id = ?').run(d.disposal_date, d.disposal_amount, id);
   // gain/loss = disposal_amount - book_value
@@ -311,7 +358,7 @@ app.post('/fixed-assets/:id/dispose', async (c) => {
 
 // Purchases / supplies
 app.get('/purchases', (c) => {
-  const branchId = c.req.query('branch_id');
+  const branchId = scopeBranch(c);
   let sql = 'SELECT p.*, b.name AS branch_name, u.name AS user_name FROM purchases p LEFT JOIN branches b ON b.id=p.branch_id LEFT JOIN users u ON u.id=p.user_id WHERE 1=1';
   const params: any[] = [];
   if (branchId) { sql += ' AND p.branch_id = ?'; params.push(branchId); }
@@ -335,19 +382,20 @@ app.post('/purchases', async (c) => {
   const parsed = schema.safeParse(body);
   if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
   const d = parsed.data;
+  const branch = enforceBranch(c, d.branch_id) ?? d.branch_id ?? null;
   const total = d.items.reduce((s, it) => s + it.quantity * it.unit_cost, 0);
   const n = nextCounter('purchase');
   const pn = `PUR-${String(n).padStart(5, '0')}`;
-  const r = db.prepare('INSERT INTO purchases (purchase_number, supplier_name, branch_id, date, total, payment_status, notes, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(pn, d.supplier_name ?? null, d.branch_id ?? null, d.date, total, d.payment_status ?? 'unpaid', d.notes ?? null, Number(user.sub));
+  const r = db.prepare('INSERT INTO purchases (purchase_number, supplier_name, branch_id, date, total, payment_status, notes, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(pn, d.supplier_name ?? null, branch, d.date, total, d.payment_status ?? 'unpaid', d.notes ?? null, Number(user.sub));
   const pid = Number(r.lastInsertRowid);
   const stmt = db.prepare('INSERT INTO purchase_items (purchase_id, product_id, quantity, unit_cost, total) VALUES (?, ?, ?, ?, ?)');
   for (const it of d.items) {
     stmt.run(pid, it.product_id, it.quantity, it.unit_cost, it.quantity * it.unit_cost);
     // add stock
-    const existing = db.prepare('SELECT id FROM stock_levels WHERE branch_id = ? AND product_id = ?').get(d.branch_id ?? 1, it.product_id) as any;
-    if (existing) db.prepare('UPDATE stock_levels SET quantity = quantity + ?, updated_at = datetime(\'now\') WHERE branch_id = ? AND product_id = ?').run(it.quantity, d.branch_id ?? 1, it.product_id);
-    else db.prepare('INSERT INTO stock_levels (branch_id, product_id, quantity) VALUES (?, ?, ?)').run(d.branch_id ?? 1, it.product_id, it.quantity);
-    db.prepare(`INSERT INTO stock_movements (branch_id, product_id, type, quantity, unit_cost, total_cost, reference, user_id) VALUES (?, ?, 'purchase', ?, ?, ?, ?, ?)`).run(d.branch_id ?? 1, it.product_id, it.quantity, it.unit_cost, it.quantity * it.unit_cost, pn, Number(user.sub));
+    const existing = db.prepare('SELECT id FROM stock_levels WHERE branch_id = ? AND product_id = ?').get(branch ?? 1, it.product_id) as any;
+    if (existing) db.prepare('UPDATE stock_levels SET quantity = quantity + ?, updated_at = datetime(\'now\') WHERE branch_id = ? AND product_id = ?').run(it.quantity, branch ?? 1, it.product_id);
+    else db.prepare('INSERT INTO stock_levels (branch_id, product_id, quantity) VALUES (?, ?, ?)').run(branch ?? 1, it.product_id, it.quantity);
+    db.prepare(`INSERT INTO stock_movements (branch_id, product_id, type, quantity, unit_cost, total_cost, reference, user_id) VALUES (?, ?, 'purchase', ?, ?, ?, ?, ?)`).run(branch ?? 1, it.product_id, it.quantity, it.unit_cost, it.quantity * it.unit_cost, pn, Number(user.sub));
   }
   return c.json({ id: pid, purchase_number: pn, total });
 });
@@ -359,7 +407,7 @@ app.get('/products-by-type/:type', (c) => {
 
 // Stock valuation (cost)
 app.get('/reports/stock-valuation', (c) => {
-  const branchId = c.req.query('branch_id');
+  const branchId = scopeBranch(c);
   let sql = `SELECT sl.branch_id, b.name AS branch_name, p.id AS product_id, p.name, p.sku, p.cost_price, sl.quantity, (sl.quantity * p.cost_price) AS value
              FROM stock_levels sl JOIN products p ON p.id=sl.product_id JOIN branches b ON b.id=sl.branch_id WHERE 1=1`;
   const params: any[] = [];
@@ -372,12 +420,12 @@ app.get('/reports/stock-valuation', (c) => {
 
 // Dashboard summary
 app.get('/dashboard', (c) => {
-  const branchId = c.req.query('branch_id');
+  const branchId = scopeBranch(c);
   const today = new Date().toISOString().slice(0, 10);
   const salesToday = db.prepare(`SELECT COALESCE(SUM(total),0) AS v, COUNT(*) AS c FROM sales WHERE date(created_at) = ?` + (branchId ? ' AND branch_id = ?' : '')).get(...(branchId ? [today, branchId] : [today])) as any;
   const ordersPending = db.prepare(`SELECT COUNT(*) AS c FROM orders WHERE status = 'pending'` + (branchId ? ' AND branch_id = ?' : '')).get(...(branchId ? [branchId] : [])) as any;
   const lowStock = db.prepare(`SELECT COUNT(*) AS c FROM stock_levels sl JOIN products p ON p.id=sl.product_id WHERE sl.quantity <= p.reorder_level` + (branchId ? ' AND sl.branch_id = ?' : '')).get(...(branchId ? [branchId] : [])) as any;
-  const employees = db.prepare('SELECT COUNT(*) AS c FROM employees WHERE status = "active"').get() as any;
+  const employees = db.prepare(`SELECT COUNT(*) AS c FROM employees WHERE status = 'active'` + (branchId ? ' AND branch_id = ?' : '')).get(...(branchId ? [branchId] : [])) as any;
   return c.json({
     sales_today: salesToday?.v ?? 0,
     sales_count_today: salesToday?.c ?? 0,

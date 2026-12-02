@@ -1,14 +1,14 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db';
-import { hasRole } from '../auth';
+import { hasRole, scopeBranch, enforceBranch, inBranch, ownRow } from '../auth';
 import { nextCounter } from '../db';
 
 const app = new Hono();
 
 // Employees
 app.get('/employees', (c) => {
-  const branchId = c.req.query('branch_id');
+  const branchId = scopeBranch(c);
   let sql = 'SELECT e.*, b.name AS branch_name FROM employees e LEFT JOIN branches b ON b.id=e.branch_id WHERE 1=1';
   const params: any[] = [];
   if (branchId) { sql += ' AND e.branch_id = ?'; params.push(branchId); }
@@ -24,8 +24,10 @@ app.post('/employees', async (c) => {
   const parsed = schema.safeParse(body);
   if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
   const d = parsed.data;
+  // A branch account can only add staff to its own branch.
+  const branchId = enforceBranch(c, d.branch_id) ?? d.branch_id ?? null;
   const en = d.employee_number || `EMP-${String(nextCounter('employee')).padStart(4, '0')}`;
-  const r = db.prepare('INSERT INTO employees (employee_number, name, national_id, phone, email, branch_id, position, department, basic_salary, hire_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(en, d.name, d.national_id ?? null, d.phone ?? null, d.email ?? null, d.branch_id ?? null, d.position ?? null, d.department ?? null, d.basic_salary ?? 0, d.hire_date ?? null);
+  const r = db.prepare('INSERT INTO employees (employee_number, name, national_id, phone, email, branch_id, position, department, basic_salary, hire_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(en, d.name, d.national_id ?? null, d.phone ?? null, d.email ?? null, branchId, d.position ?? null, d.department ?? null, d.basic_salary ?? 0, d.hire_date ?? null);
   return c.json({ id: r.lastInsertRowid, employee_number: en });
 });
 
@@ -34,15 +36,16 @@ app.put('/employees/:id', async (c) => {
   if (!hasRole(user, 'admin', 'hr', 'manager')) return c.json({ error: 'Forbidden' }, 403);
   const id = c.req.param('id');
   const body = await c.req.json();
+  if (!ownRow(c, 'SELECT * FROM employees WHERE id = ?', id)) return c.json({ error: 'Not found' }, 404);
   db.prepare('UPDATE employees SET name=COALESCE(?,name), phone=COALESCE(?,phone), email=COALESCE(?,email), branch_id=COALESCE(?,branch_id), position=COALESCE(?,position), department=COALESCE(?,department), basic_salary=COALESCE(?,basic_salary), status=COALESCE(?,status) WHERE id=?')
-    .run(body.name ?? null, body.phone ?? null, body.email ?? null, body.branch_id ?? null, body.position ?? null, body.department ?? null, body.basic_salary ?? null, body.status ?? null, id);
+    .run(body.name ?? null, body.phone ?? null, body.email ?? null, enforceBranch(c, body.branch_id ?? null), body.position ?? null, body.department ?? null, body.basic_salary ?? null, body.status ?? null, id);
   return c.json({ ok: true });
 });
 
 // Attendance
 app.get('/attendance', (c) => {
   const employeeId = c.req.query('employee_id');
-  const branchId = c.req.query('branch_id');
+  const branchId = scopeBranch(c);
   const from = c.req.query('from');
   const to = c.req.query('to');
   let sql = `SELECT a.*, e.name AS employee_name, e.employee_number FROM attendance a JOIN employees e ON e.id=a.employee_id WHERE 1=1`;
@@ -62,9 +65,12 @@ app.post('/attendance/clock-in', async (c) => {
   const parsed = schema.safeParse(body);
   if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
   const d = parsed.data;
+  const emp = ownRow(c, 'SELECT branch_id FROM employees WHERE id = ?', d.employee_id);
+  if (!emp) return c.json({ error: 'Employee not in your branch' }, 404);
+  const branchId = enforceBranch(c, d.branch_id) ?? emp.branch_id ?? null;
   const today = new Date().toISOString().slice(0, 10);
   const timeIn = d.time_in || new Date().toTimeString().slice(0, 8);
-  const r = db.prepare('INSERT INTO attendance (employee_id, branch_id, date, time_in, status, notes) VALUES (?, ?, ?, ?, ?, ?)').run(d.employee_id, d.branch_id ?? null, today, timeIn, 'present', d.notes ?? null);
+  const r = db.prepare('INSERT INTO attendance (employee_id, branch_id, date, time_in, status, notes) VALUES (?, ?, ?, ?, ?, ?)').run(d.employee_id, branchId, today, timeIn, 'present', d.notes ?? null);
   return c.json({ id: r.lastInsertRowid });
 });
 
@@ -74,7 +80,7 @@ app.post('/attendance/clock-out', async (c) => {
   const parsed = schema.safeParse(body);
   if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
   const d = parsed.data;
-  const row = db.prepare('SELECT * FROM attendance WHERE id = ?').get(d.attendance_id) as any;
+  const row = ownRow(c, 'SELECT * FROM attendance WHERE id = ?', d.attendance_id);
   if (!row) return c.json({ error: 'Not found' }, 404);
   const timeOut = d.time_out || new Date().toTimeString().slice(0, 8);
   // compute hours
@@ -93,9 +99,11 @@ app.get('/leave-types', (c) => c.json(db.prepare('SELECT * FROM leave_types').al
 // Leave requests
 app.get('/leave', (c) => {
   const employeeId = c.req.query('employee_id');
+  const branchId = scopeBranch(c);
   let sql = `SELECT lr.*, e.name AS employee_name, lt.name AS leave_type_name FROM leave_requests lr JOIN employees e ON e.id=lr.employee_id JOIN leave_types lt ON lt.id=lr.leave_type_id WHERE 1=1`;
   const params: any[] = [];
   if (employeeId) { sql += ' AND lr.employee_id = ?'; params.push(employeeId); }
+  if (branchId) { sql += ' AND e.branch_id = ?'; params.push(branchId); }
   sql += ' ORDER BY lr.created_at DESC';
   return c.json(db.prepare(sql).all(...params));
 });
@@ -106,6 +114,9 @@ app.post('/leave', async (c) => {
   const parsed = schema.safeParse(body);
   if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
   const d = parsed.data;
+  if (!ownRow(c, 'SELECT branch_id FROM employees WHERE id = ?', d.employee_id)) {
+    return c.json({ error: 'Employee not in your branch' }, 404);
+  }
   const r = db.prepare('INSERT INTO leave_requests (employee_id, leave_type_id, start_date, end_date, days, reason) VALUES (?, ?, ?, ?, ?, ?)').run(d.employee_id, d.leave_type_id, d.start_date, d.end_date, d.days, d.reason ?? null);
   return c.json({ id: r.lastInsertRowid });
 });
@@ -114,13 +125,15 @@ app.put('/leave/:id', async (c) => {
   const user = (c as any).get('user') as any;
   const id = c.req.param('id');
   const body = await c.req.json();
+  const leave = db.prepare('SELECT lr.id, e.branch_id FROM leave_requests lr JOIN employees e ON e.id=lr.employee_id WHERE lr.id = ?').get(id) as any;
+  if (!inBranch(c, leave)) return c.json({ error: 'Not found' }, 404);
   db.prepare('UPDATE leave_requests SET status = ?, approved_by = ? WHERE id = ?').run(body.status, Number(user.sub), id);
   return c.json({ ok: true });
 });
 
 // Payroll
 app.get('/payroll', (c) => {
-  const branchId = c.req.query('branch_id');
+  const branchId = scopeBranch(c);
   const period = c.req.query('period'); // YYYY-MM
   let sql = `SELECT p.*, e.name AS employee_name, e.employee_number, b.name AS branch_name FROM payroll p JOIN employees e ON e.id=p.employee_id LEFT JOIN branches b ON b.id=p.branch_id WHERE 1=1`;
   const params: any[] = [];
@@ -138,9 +151,10 @@ app.post('/payroll/generate', async (c) => {
   const parsed = schema.safeParse(body);
   if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
   const d = parsed.data;
+  const branchId = enforceBranch(c, d.branch_id) ?? d.branch_id ?? null;
   let empSql = 'SELECT * FROM employees WHERE status = "active"';
   const params: any[] = [];
-  if (d.branch_id) { empSql += ' AND branch_id = ?'; params.push(d.branch_id); }
+  if (branchId) { empSql += ' AND branch_id = ?'; params.push(branchId); }
   const emps = db.prepare(empSql).all(...params) as any[];
   const insert = db.prepare('INSERT INTO payroll (employee_id, branch_id, period_month, period_year, basic_salary, overtime_pay, net_pay) VALUES (?, ?, ?, ?, ?, ?, ?)');
   for (const e of emps) {
@@ -160,6 +174,7 @@ app.put('/payroll/:id', async (c) => {
   if (!hasRole(user, 'admin', 'hr', 'accountant')) return c.json({ error: 'Forbidden' }, 403);
   const id = c.req.param('id');
   const body = await c.req.json();
+  if (!ownRow(c, 'SELECT * FROM payroll WHERE id = ?', id)) return c.json({ error: 'Not found' }, 404);
   db.prepare('UPDATE payroll SET allowances=COALESCE(?,allowances), deductions=COALESCE(?,deductions), overtime_pay=COALESCE(?,overtime_pay), status=COALESCE(?,status), paid_at=COALESCE(?,paid_at) WHERE id=?')
     .run(body.allowances ?? null, body.deductions ?? null, body.overtime_pay ?? null, body.status ?? null, body.paid_at ?? null, id);
   // recompute net

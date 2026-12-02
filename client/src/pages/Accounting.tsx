@@ -187,8 +187,8 @@ export default function Accounting() {
               <input className="border p-2 rounded" placeholder="Reference" value={jeForm.reference} onChange={(e) => setJeForm({ ...jeForm, reference: e.target.value })} />
             </div>
             {jeForm.lines.map((l, i) => (
-              <div key={i} className="flex gap-2">
-                <select className="border p-2 rounded flex-1" value={l.account_id} onChange={(e) => { const lines = [...jeForm.lines]; lines[i].account_id = e.target.value; setJeForm({ ...jeForm, lines }); }}>
+              <div key={i} className="flex flex-wrap items-center gap-2">
+                <select className="border p-2 rounded w-full min-w-0 sm:w-auto sm:flex-1" value={l.account_id} onChange={(e) => { const lines = [...jeForm.lines]; lines[i].account_id = e.target.value; setJeForm({ ...jeForm, lines }); }}>
                   <option value="">Account</option>
                   {coa.map((a: any) => <option key={a.id} value={a.id}>{a.code} {a.name}</option>)}
                 </select>
@@ -287,28 +287,28 @@ export default function Accounting() {
         <div>
           <button onClick={loadSalesReports} className="bg-green-700 text-white px-4 py-2 rounded mb-4">Load Sales Reports</button>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div className="bg-white p-4 rounded shadow">
+            <div className="bg-white p-4 rounded shadow overflow-auto">
               <h3 className="font-bold mb-2">By Product</h3>
               <table className="w-full text-sm">
                 <thead className="bg-gray-100"><tr><th className="p-1 text-left">Product</th><th className="p-1 text-right">Qty</th><th className="p-1 text-right">Total</th></tr></thead>
                 <tbody>{salesByProduct.map((r: any) => <tr key={r.id} className="border-t"><td className="p-1">{r.name}</td><td className="p-1 text-right">{r.qty}</td><td className="p-1 text-right">{Number(r.total).toFixed(2)}</td></tr>)}</tbody>
               </table>
             </div>
-            <div className="bg-white p-4 rounded shadow">
+            <div className="bg-white p-4 rounded shadow overflow-auto">
               <h3 className="font-bold mb-2">By Customer</h3>
               <table className="w-full text-sm">
                 <thead className="bg-gray-100"><tr><th className="p-1 text-left">Customer</th><th className="p-1 text-right">Sales</th><th className="p-1 text-right">Total</th></tr></thead>
                 <tbody>{salesByCustomer.map((r: any) => <tr key={r.id} className="border-t"><td className="p-1">{r.name}</td><td className="p-1 text-right">{r.sales_count}</td><td className="p-1 text-right">{Number(r.total).toFixed(2)}</td></tr>)}</tbody>
               </table>
             </div>
-            <div className="bg-white p-4 rounded shadow">
+            <div className="bg-white p-4 rounded shadow overflow-auto">
               <h3 className="font-bold mb-2">By Individual (Salesperson)</h3>
               <table className="w-full text-sm">
                 <thead className="bg-gray-100"><tr><th className="p-1 text-left">User</th><th className="p-1 text-right">Sales</th><th className="p-1 text-right">Total</th></tr></thead>
                 <tbody>{salesByIndividual.map((r: any) => <tr key={r.id} className="border-t"><td className="p-1">{r.name}</td><td className="p-1 text-right">{r.sales_count}</td><td className="p-1 text-right">{Number(r.total).toFixed(2)}</td></tr>)}</tbody>
               </table>
             </div>
-            <div className="bg-white p-4 rounded shadow">
+            <div className="bg-white p-4 rounded shadow overflow-auto">
               <h3 className="font-bold mb-2">By Branch</h3>
               <table className="w-full text-sm">
                 <thead className="bg-gray-100"><tr><th className="p-1 text-left">Branch</th><th className="p-1 text-right">Sales</th><th className="p-1 text-right">Total</th></tr></thead>
@@ -425,8 +425,8 @@ export default function Accounting() {
               </select>
             </div>
             {purForm.items.map((it, i) => (
-              <div key={i} className="flex gap-2">
-                <select className="border p-2 rounded flex-1" value={it.product_id} onChange={(e) => updPurItem(i, 'product_id', e.target.value)}>
+              <div key={i} className="flex flex-wrap items-center gap-2">
+                <select className="border p-2 rounded w-full min-w-0 sm:w-auto sm:flex-1" value={it.product_id} onChange={(e) => updPurItem(i, 'product_id', e.target.value)}>
                   <option value="">Product</option>
                   {products.map((p: any) => <option key={p.id} value={p.id}>{p.name}</option>)}
                 </select>
@@ -454,7 +454,7 @@ export default function Accounting() {
         <div>
           <button onClick={loadStockVal} className="bg-green-700 text-white px-4 py-2 rounded mb-4">Load Stock Valuation</button>
           {stockVal && (
-            <div className="bg-white p-4 rounded shadow">
+            <div className="bg-white p-4 rounded shadow overflow-auto">
               <h2 className="font-bold mb-2">Stock Valuation (at cost)</h2>
               <table className="w-full text-sm">
                 <thead className="bg-gray-100"><tr><th className="p-2 text-left">Branch</th><th className="p-2 text-left">Product</th><th className="p-2 text-right">Qty</th><th className="p-2 text-right">Cost</th><th className="p-2 text-right">Value</th></tr></thead>

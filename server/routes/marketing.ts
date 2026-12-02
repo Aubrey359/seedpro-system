@@ -1,12 +1,12 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db';
-import { hasRole } from '../auth';
+import { hasRole, scopeBranch, enforceBranch } from '../auth';
 
 const app = new Hono();
 
 app.get('/visits', (c) => {
-  const branchId = c.req.query('branch_id');
+  const branchId = scopeBranch(c);
   let sql = `SELECT cv.*, c.name AS customer_name, b.name AS branch_name, u.name AS user_name
              FROM customer_visits cv LEFT JOIN customers c ON c.id=cv.customer_id LEFT JOIN branches b ON b.id=cv.branch_id LEFT JOIN users u ON u.id=cv.user_id WHERE 1=1`;
   const params: any[] = [];
@@ -22,6 +22,7 @@ app.post('/visits', async (c) => {
   const parsed = schema.safeParse(body);
   if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
   const d = parsed.data;
+  d.branch_id = enforceBranch(c, d.branch_id) ?? d.branch_id;
   db.prepare('INSERT INTO customer_visits (customer_id, branch_id, visit_date, purpose, notes, user_id) VALUES (?, ?, ?, ?, ?, ?)').run(d.customer_id ?? null, d.branch_id ?? null, d.visit_date, d.purpose ?? null, d.notes ?? null, Number(user.sub));
   return c.json({ ok: true });
 });

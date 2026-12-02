@@ -1,31 +1,9 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db';
-import { hashPassword, verifyPassword, issueToken, getUserById } from '../auth';
+import { verifyPassword, issueToken, getUserById } from '../auth';
 
 const app = new Hono();
-
-const registerSchema = z.object({
-  email: z.string().email(),
-  password: z.string().min(6),
-  name: z.string().min(1),
-  role: z.string().optional(),
-  branch_id: z.number().optional(),
-});
-
-app.post('/register', async (c) => {
-  const body = await c.req.json();
-  const parsed = registerSchema.safeParse(body);
-  if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
-  const { email, password, name, role, branch_id } = parsed.data;
-  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
-  if (existing) return c.json({ error: 'Email already registered' }, 409);
-  const hp = await hashPassword(password);
-  const r = db.prepare('INSERT INTO users (email, password_hash, name, role, branch_id) VALUES (?, ?, ?, ?, ?)').run(email, hp, name, role || 'cashier', branch_id ?? null);
-  const user = getUserById(Number(r.lastInsertRowid));
-  const token = await issueToken(user);
-  return c.json({ token, user });
-});
 
 const loginSchema = z.object({ email: z.string().email(), password: z.string() });
 
